@@ -191,7 +191,8 @@ const BASE = Object.freeze({
   power: 13,        // m/s^2 drive at standstill, falls linearly to 0 at vmax
   vmax: 52,         // m/s, drive cut-off (real top speed is lower because of drag)
   brake: 17,        // m/s^2
-  handDec: 4,       // handbrake decel m/s^2
+  handDec: 5.5,     // handbrake: locked rear wheels drag the car along its direction of travel (m/s^2), sideways too
+  handDrive: 0.35,  // share of the drive that still gets through while the handbrake is on
   grip: 1,          // multiplies GRIP * stage grip
   offGripLoss: 0.25,// lateral grip lost fully off the road
   traction: 16,     // traction circle: longitudinal accel that costs 25% of lateral grip (driving)
@@ -199,19 +200,25 @@ const BASE = Object.freeze({
   latStiff: 14,     // how hard the tyres pull the velocity back to the heading (1/s)
   wb: 2.5,          // physics wheelbase (kinematic yaw)
   lock0: 0.55, lockDrop: 0.40,         // max steer angle = lock0 - lockDrop * min(1, v/42)
-  steerIn: 5.5, steerInDrop: 2.5, steerOut: 9, // normalised steering ramp rates (1/s)
+  steerIn: 7, steerInDrop: 3, steerOut: 12, // normalised steering ramp rates (1/s)
   yawMargin: 1.06,  // yaw authority beyond the grip limit with no slide (1 = pure carve)
-  driftYaw: 1.5,    // extra yaw authority per unit of drift state
-  handYaw: 1.8, handLat: 0.55, // handbrake yaw bonus / lateral grip factor
+  // slides: steering into one adds a fixed yaw rate on top of the grip-limited turn (rad/s per unit of drift state, and
+  // while the handbrake is on). The self-aligning pull works against it, so a slide settles at about
+  // driftYaw / align radians at any speed instead of growing as the car slows.
+  driftYaw: 0.65, handYaw: 1.0,
+  handLat: 0.78,    // lateral grip left with the handbrake on (the front tyres still bite, so the path keeps turning)
   liftOff: 0.7, liftRate: 2.2, // lift-off oversteer target and build rate
   trail: 0.4,       // trail-brake rotation target
   powerOS: 0,       // power-oversteer added on top of the loose-surface term
   holdMax: 0.6,     // drift state that throttle + steer can sustain
-  driftLatLoss: 0.2,// lateral grip lost per unit drift
-  alignBase: 1.45, alignHold: 0.8, assist: 1.2, // self-aligning / counter-steer assist
+  driftLatLoss: 0,  // lateral grip lost per unit drift
+  slideBite: 0.12,  // extra lateral grip once the tyres are well sideways (loose surfaces bite harder in a slide)
+  alignBase: 1.45, alignHold: 0.3, assist: 1.2, // self-aligning (less while a slide is held on the throttle) / counter-steer assist
+  assistFree: 0.25, // share of the assist that also acts with the steering released (the tyres, not the nose, end the slide)
   betaLim: 0.75,    // slide angle where the anti-spin pull-back starts (rad)
+  betaLimHand: 0.7, // ... with the handbrake on
   betaLimDrift: 0,  // extra slide angle allowed per unit drift state
-  yawResp: 10,      // yaw-rate response (1/s)
+  yawResp: 13,      // yaw-rate response (1/s)
   mass: 1,          // collision response: lighter bounces/spins more, heavier ploughs on
   roll: 0.25,       // rolling resistance m/s^2
   offDrag: 0.17, offFlat: 1.2,   // off-road drag: per m/s and flat
@@ -585,7 +592,7 @@ export class Car {
 
     this.x = 0; this.y = 0; this.z = 0; this.yaw = 0;
     this.vx = 0; this.vz = 0; this.vy = 0; this.yawRate = 0;
-    this.speed = 0; this.vf = 0; this.slip = 0; this.steer = 0;
+    this.speed = 0; this.vf = 0; this.slip = 0; this.steer = 0; this.steerVis = 0;
     this.idx = 0; this.roadDist = 0; this.offroad = 0; this.rough = 0; this._roughRaw = 0; this.grounded = true;
     this.airTime = 0;      // s of the current flight (0 on the ground)
     this.lastJump = null;  // { time, dist, landingSpeedLoss } of the last flight longer than JUMP_REPORT
@@ -644,7 +651,7 @@ export class Car {
     for (let i = 0; i < 4; i++) {
       const pivot = new THREE.Group();
       pivot.position.set(pos[i][0], dm.wheelR, pos[i][1]);
-      pivot.rotation.y = i < 2 ? this.steer : 0;
+      pivot.rotation.y = i < 2 ? this.steerVis || 0 : 0;
       const m = new THREE.Mesh(pos[i][0] > 0 ? wl : wr, this.detailMat);
       m.castShadow = true;
       m.rotation.x = spin;
@@ -718,7 +725,7 @@ export class Car {
     this.yaw = Math.atan2(stage.tx[idx], stage.tz[idx]);
     this.y = stage.height(this.x, this.z);
     this.vx = this.vz = this.vy = 0; this.yawRate = 0;
-    this.speed = this.vf = this.slip = 0; this.steer = 0; this._sIn = 0;
+    this.speed = this.vf = this.slip = 0; this.steer = 0; this.steerVis = 0; this._sIn = 0;
     this.idx = idx; this.roadDist = 0; this.offroad = 0; this.rough = 0; this._roughRaw = 0; this.grounded = true;
     this.airTime = 0; this.lastJump = null; this._droop = 0;
     this.impact = 0; this.rpm = 0.25; this.gear = 1; this.throttle = 0; this._thrAvg = 0;
@@ -783,12 +790,12 @@ export class Car {
       if (vf > -1) drive += thr * K.power * Math.max(0, 1 - vf / K.vmax);
       else drive += thr * 14;
       if (rr > 0) drive *= 1 - K.roughSpin * rr; // wheelspin on loose rough
+      if (hand) drive *= K.handDrive;            // the handbrake also slows a car that keeps its foot in
       const braking = brk > 0 && vf > 1;
       if (brk > 0) {
         if (vf > 1) decel += rr > 0 ? brk * K.brake * (1 - K.roughBrake * rr) : brk * K.brake;
         else if (vf > -REV_MAX) drive -= brk * REV_ACC * Math.min(1, (vf + REV_MAX) / 2);
       }
-      if (hand) decel += K.handDec;
       if (thr < 0.05 && vf > 2) decel += 1.1 + 0.025 * vf; // engine braking
       decel += K.roll + Math.abs(vf) * (0.03 + K.offDrag * off) + off * K.offFlat;
       // rough drag; deeper going on slippery surfaces (snow, wet), a little lighter on hardpack
@@ -818,25 +825,35 @@ export class Car {
       // ---- lateral grip with traction circle ----
       const use = Math.min(1, longUse / (braking ? K.tractionBrake : K.traction));
       let maxLat = baseLat * (1 - 0.25 * use * use) * (1 - K.driftLatLoss * d);
+      if (K.slideBite) maxLat *= 1 + K.slideBite * smoothstep(0.08, 0.26, Math.abs(beta));
       if (hand) maxLat *= K.handLat;
-      if (thr > 0.5 && d > 0.2 && Math.abs(vl) > 1.5) maxLat *= 0.9;
       aLat = clamp(-vl * K.latStiff, -maxLat, maxLat);
       vl += aLat * dt;
+      // handbrake: the locked rear wheels drag along the direction of travel, so a car that is sideways slows hard
+      // instead of skating on (the tighter line of a handbrake turn comes from the speed it sheds)
+      if (hand) {
+        const V = Math.hypot(vf, vl);
+        if (V > 1e-3) { const k = Math.max(0, V - K.handDec * dt) / V; vf *= k; vl *= k; }
+      }
 
       // ---- yaw: proportional to steering, speed-limited near the grip limit ----
       const av = Math.max(Math.abs(vf), 4);
       const wKin = Math.abs(vf) * Math.tan(maxSteer) / K.wb;
-      const wGrip = baseLat / av * (K.yawMargin + K.driftYaw * d + (hand ? K.handYaw : 0));
-      const wMax = Math.min(wKin * (hand ? 1.35 : 1), wGrip);
-      let target = sN * wMax * Math.sign(vf || 1);
-      // self-aligning toward the velocity; weaker while a slide is held on throttle,
-      // stronger (counter-steer assist) when the player isn't steering into the slide
+      const wGrip = baseLat / av * K.yawMargin;
+      // steering into the turn / slide (not against it) gets the slide authority on top
       const intoSlide = sN !== 0 && Math.sign(sN) === -Math.sign(beta);
-      let align = hand ? 0.5 : K.alignBase - K.alignHold * d * thr;
-      if (!intoSlide && !hand) align += K.assist;
+      const counter = sN !== 0 && !intoSlide && Math.abs(beta) > 0.06;
+      const wSlide = counter ? 0 : (K.driftYaw * d + (hand ? K.handYaw : 0)) * smoothstep(1.5, 6, vf); // rolling forwards only
+      const wMax = Math.min(wKin * (hand ? 1.35 : 1), wGrip) + wSlide;
+      let target = sN * wMax * Math.sign(vf || 1);
+      // self-aligning toward the velocity; weaker while a slide is held on throttle, stronger (counter-steer assist)
+      // on opposite lock. With the steering released most of the assist stays off: the nose holds while the tyres
+      // pull the car's path round to it, so a slide ends pointing where the car was aimed.
+      let align = K.alignBase - K.alignHold * d * thr;
+      if (!intoSlide) align += K.assist * (sN !== 0 ? 1 : K.assistFree);
       target += beta * align * Math.min(1, speed / 3);
       // anti-spin: pull back hard past the slide limit
-      const bLim = hand ? 1.2 : K.betaLim + K.betaLimDrift * this.drift;
+      const bLim = hand ? K.betaLimHand : K.betaLim + K.betaLimDrift * this.drift;
       if (Math.abs(beta) > bLim) target += Math.sign(beta) * (Math.abs(beta) - bLim) * 6;
       // rough ground jostles the heading a little (deterministic bumps under the car)
       if (rr > 0) target += K.roughJolt * rr * Math.min(1, speed / 20) * roughBump(this.x, this.z, 1);
@@ -924,6 +941,10 @@ export class Car {
     const vl2 = this.vx * f2z - this.vz * f2x;
     this.slip = Math.abs(vl2);
     this.driftAngle = this.speed > 2 ? Math.atan2(vl2, Math.abs(this.vf)) : 0;
+    // what the front wheels show: in a slide they point along the direction of travel (opposite lock), like a driver
+    // catching it, on top of the steering asked for
+    const cs = this.vf > 2 ? this.driftAngle * smoothstep(0.1, 0.3, Math.abs(this.driftAngle)) : 0;
+    this.steerVis += (clamp(this.steer * (1 - 0.6 * Math.min(1, Math.abs(cs) * 3)) + cs, -K.lock0, K.lock0) - this.steerVis) * Math.min(1, 14 * dt);
 
     // fake gearbox
     const G = K.gears;
@@ -1070,7 +1091,7 @@ export class Car {
     const spin = this.grounded ? this.vf / this.dims.wheelR : this.throttle * 40;
     for (let i = 0; i < 4; i++) {
       this.wheels[i].rotation.x = (this.wheels[i].rotation.x + spin * dt) % (Math.PI * 2);
-      if (i < 2) this.wheelPivots[i].rotation.y = this.steer;
+      if (i < 2) this.wheelPivots[i].rotation.y = this.steerVis;
     }
     // wheels droop on their springs in the air and snap back on landing
     const droopT = !this.grounded && this.airTime > 0.06 ? 0.09 : 0;
