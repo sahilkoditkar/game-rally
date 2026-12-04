@@ -32,6 +32,17 @@ easing off (and at most a light brake) before tight corners, planned with a marg
 is never quicker than driving yourself. Physics, gates, penalties, ghosts and medals are unchanged. It is on by
 default on touch-only devices and off elsewhere (saved as `dustline.autogas`).
 
+### Driving
+
+- **Steering** answers quickly: a tap is a small correction, a held key is the tightest line the tyres can hold at that
+  speed. Lift off or brake while turning and the tail steps out a little, which tucks the nose in.
+- **Handbrake + steer** starts a slide: the tail comes round, the car sheds speed and its line tightens. A tap sets up
+  a drift of about 25°; hold it for a hairpin and the car pivots round and drives out. The handbrake slows the car
+  even with the throttle held.
+- **In a slide** the throttle keeps it going and pulls the car round the corner, lifting shrinks it, letting go of the
+  steering ends it with the car heading where its nose points, and opposite lock catches it sooner. The front wheels
+  show the opposite lock.
+
 ### First launch and tips
 
 The very first launch shows what the game is and one big **PLAY** (straight into the first stage); the full menu
